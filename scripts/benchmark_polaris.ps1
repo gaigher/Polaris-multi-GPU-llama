@@ -29,6 +29,19 @@ param(
     [int]$UBatch = 512,
     # Balayage -b/-ub : "2048:512,1024:256,..." — labels = b{b}ub{ub}, meme binaire
     [string]$BatchVariants = "",
+    # Balayage --tensor-split : "auto;0.85,1,1,1,1,1;..." (separateur ;) — labels ts_*
+    [string]$TensorSplitVariants = "",
+    # Balayage -tb : "0,8,12,16,24" (0 = pas de -tb) — labels tb{n}
+    [string]$ThreadsBatchVariants = "",
+    # Balayage --device : "Vulkan0,...,Vulkan5;Vulkan5,...,Vulkan0" (separateur ;) — labels dev*
+    [string]$DeviceVariants = "",
+    # Configs combinees : "label|devices|tsplit;..." (tsplit vide = auto) — ex. combo|V1..V0|1,1,1,1,1,0.75
+    [string]$ConfigVariants = "",
+    # Balayage --numa : "none;distribute;isolate;isolate_aff0" (aff0 = isolate + affinite CPU 0-11)
+    [string]$NumaVariants = "",
+    # GPT-OSS : motif -ot S-23 (vide = defaut campagne gptoss)
+    [string]$Ot = "",
+    [string]$MoeCache = "off",
     [int]$Threads = 8,
     [int]$ThreadsBatch = -1,
     [string]$Numa = "",
@@ -74,7 +87,35 @@ $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
 $csvPath = Join-Path $dirResults "polaris-$Campagne-$stamp.csv"
 $metaPath = Join-Path $dirResults "polaris-$Campagne-$stamp.meta.txt"
 
-$batchMap = @{}  # label -> @{ Batch=..; UBatch=.. }
+$batchMap = @{}   # label -> @{ Batch=..; UBatch=.. }
+$tsMap = @{}      # label -> tensor-split string ("" = auto)
+$tbMap = @{}      # label -> threads-batch (-1 = omit)
+$devMap = @{}     # label -> --device list
+$numaMap = @{}    # label -> --numa ("" = omit)
+$affMap = @{}     # label -> ProcessorAffinity IntPtr (Zero = default)
+
+$modeCount = @($BatchVariants, $TensorSplitVariants, $ThreadsBatchVariants, $DeviceVariants, $ConfigVariants, $NumaVariants) |
+    Where-Object { $_ -and $_.Trim() } | Measure-Object | Select-Object -ExpandProperty Count
+if ($modeCount -gt 1) {
+    Write-Error "Un seul mode de balayage a la fois : BatchVariants / TensorSplitVariants / ThreadsBatchVariants / DeviceVariants / ConfigVariants / NumaVariants"
+}
+
+# Affinite socket 0 = 12 premiers logical CPUs (2x E5-2620 v3 typique)
+$script:AffMaskSock0 = [IntPtr]([int64]0xFFF)
+
+if ($Campagne -eq "gptoss" -and -not $Ot) {
+    $Ot = 'blk\.(3|4|5|6|7|8|13|14|19|20|25|26|31)\.ffn_.*_exps.=CPU'
+}
+
+function Init-LabelDefaults([string]$Lab) {
+    $batchMap[$Lab] = @{ Batch = $Batch; UBatch = $UBatch }
+    $tsMap[$Lab] = $TensorSplit
+    $tbMap[$Lab] = $ThreadsBatch
+    $devMap[$Lab] = $Peripheriques
+    $numaMap[$Lab] = $Numa
+    $affMap[$Lab] = [IntPtr]::Zero
+}
+
 if ($BatchVariants) {
     $labelList = @()
     foreach ($tok in ($BatchVariants -split ",")) {
@@ -86,9 +127,102 @@ if ($BatchVariants) {
         $uVal = [int]$parts[1].Trim()
         $lab = "b${bVal}ub${uVal}"
         $labelList += $lab
+        Init-LabelDefaults $lab
         $batchMap[$lab] = @{ Batch = $bVal; UBatch = $uVal }
     }
     if ($labelList.Count -eq 0) { Write-Error "-BatchVariants vide apres parse" }
+} elseif ($TensorSplitVariants) {
+    $labelList = @()
+    $idx = 0
+    foreach ($tok in ($TensorSplitVariants -split ";")) {
+        $t = $tok.Trim()
+        if (-not $t) { continue }
+        $idx++
+        if ($t -eq "auto" -or $t -eq "-") {
+            $lab = "ts_auto"
+            $tsVal = ""
+        } else {
+            $lab = ("ts{0}_" -f $idx) + ($t -replace "[^0-9A-Za-z.]+", "_").Trim("_")
+            if ($lab.Length -gt 48) { $lab = ("ts{0}" -f $idx) }
+            $tsVal = $t
+        }
+        $labelList += $lab
+        Init-LabelDefaults $lab
+        $tsMap[$lab] = $tsVal
+    }
+    if ($labelList.Count -eq 0) { Write-Error "-TensorSplitVariants vide apres parse" }
+} elseif ($ThreadsBatchVariants) {
+    $labelList = @()
+    foreach ($tok in ($ThreadsBatchVariants -split ",")) {
+        $t = $tok.Trim()
+        if ($t -eq "") { continue }
+        $tbVal = [int]$t
+        $lab = if ($tbVal -le 0) { "tb0" } else { "tb$tbVal" }
+        $labelList += $lab
+        Init-LabelDefaults $lab
+        $tbMap[$lab] = if ($tbVal -le 0) { -1 } else { $tbVal }
+    }
+    if ($labelList.Count -eq 0) { Write-Error "-ThreadsBatchVariants vide apres parse" }
+} elseif ($DeviceVariants) {
+    $labelList = @()
+    $idx = 0
+    foreach ($tok in ($DeviceVariants -split ";")) {
+        $t = $tok.Trim()
+        if (-not $t) { continue }
+        $idx++
+        $lab = "dev$idx"
+        $labelList += $lab
+        Init-LabelDefaults $lab
+        $devMap[$lab] = $t
+    }
+    if ($labelList.Count -eq 0) { Write-Error "-DeviceVariants vide apres parse" }
+} elseif ($ConfigVariants) {
+    $labelList = @()
+    foreach ($tok in ($ConfigVariants -split ";")) {
+        $t = $tok.Trim()
+        if (-not $t) { continue }
+        $parts = $t.Split("|")
+        if ($parts.Count -lt 2 -or $parts.Count -gt 3) {
+            Write-Error "ConfigVariants invalide '$t' (attendu label|devices|tsplit)"
+        }
+        $lab = $parts[0].Trim()
+        $dev = $parts[1].Trim()
+        $ts = if ($parts.Count -ge 3) { $parts[2].Trim() } else { "" }
+        if (-not $lab -or -not $dev) { Write-Error "ConfigVariants: label/devices vides dans '$t'" }
+        $labelList += $lab
+        Init-LabelDefaults $lab
+        $devMap[$lab] = $dev
+        $tsMap[$lab] = $ts
+    }
+    if ($labelList.Count -eq 0) { Write-Error "-ConfigVariants vide apres parse" }
+} elseif ($NumaVariants) {
+    $labelList = @()
+    foreach ($tok in ($NumaVariants -split ";")) {
+        $t = $tok.Trim()
+        if (-not $t) { continue }
+        switch -Regex ($t) {
+            '^(none|off|-)$' {
+                $lab = "numa_none"; $nVal = ""; $aff = [IntPtr]::Zero
+            }
+            '^distribute$' {
+                $lab = "numa_distribute"; $nVal = "distribute"; $aff = [IntPtr]::Zero
+            }
+            '^isolate$' {
+                $lab = "numa_isolate"; $nVal = "isolate"; $aff = [IntPtr]::Zero
+            }
+            '^(isolate_aff0|isolate\+aff0|isolate_sock0)$' {
+                $lab = "numa_isolate_aff0"; $nVal = "isolate"; $aff = $script:AffMaskSock0
+            }
+            default {
+                Write-Error "NumaVariants invalide '$t' (none|distribute|isolate|isolate_aff0)"
+            }
+        }
+        $labelList += $lab
+        Init-LabelDefaults $lab
+        $numaMap[$lab] = $nVal
+        $affMap[$lab] = $aff
+    }
+    if ($labelList.Count -eq 0) { Write-Error "-NumaVariants vide apres parse" }
 } else {
     $labelList = @()
     foreach ($tok in ($Labels -split ",")) {
@@ -96,13 +230,12 @@ if ($BatchVariants) {
         if ($t) { $labelList += $t }
     }
     if ($labelList.Count -eq 0) { Write-Error "-Labels vide" }
-    foreach ($l in $labelList) {
-        $batchMap[$l] = @{ Batch = $Batch; UBatch = $UBatch }
-    }
+    foreach ($l in $labelList) { Init-LabelDefaults $l }
 }
 
 $serverMap = @{}
-if ($Serveurs -and -not $BatchVariants) {
+$multiServerOk = -not ($BatchVariants -or $TensorSplitVariants -or $ThreadsBatchVariants -or $DeviceVariants -or $ConfigVariants -or $NumaVariants)
+if ($Serveurs -and $multiServerOk) {
     $parts = @()
     foreach ($tok in ($Serveurs -split ",")) {
         $t = $tok.Trim()
@@ -259,6 +392,11 @@ function Start-BenchServer {
         [int]$Ctx,
         [int]$BatchSize,
         [int]$UBatchSize,
+        [string]$Devices,
+        [string]$TensorSplitVal,
+        [int]$ThreadsBatchVal,
+        [string]$NumaVal,
+        [IntPtr]$AffinityMask,
         [string]$LogPath,
         [string]$OutPath
     )
@@ -270,27 +408,42 @@ function Start-BenchServer {
         "-fa", "on"
         "-np", "1"
         "--split-mode", "layer"
-        "--device", $Peripheriques
+        "--device", $Devices
         "--fit", "off"
         "-b", "$BatchSize"
         "-ub", "$UBatchSize"
         "-t", "$Threads"
         "-v", "--log-timestamps"
     )
-    if ($ThreadsBatch -gt 0) { $argsList += @("-tb", "$ThreadsBatch") }
-    if ($TensorSplit) { $argsList += @("--tensor-split", $TensorSplit) }
-    if ($Numa) { $argsList += @("--numa", $Numa) }
+    if ($ThreadsBatchVal -gt 0) { $argsList += @("-tb", "$ThreadsBatchVal") }
+    if ($TensorSplitVal) { $argsList += @("--tensor-split", $TensorSplitVal) }
+    if ($NumaVal) { $argsList += @("--numa", $NumaVal) }
+    if ($Campagne -eq "gptoss") {
+        if ($Ot) { $argsList += @("-ot", $Ot) }
+        if ($MoeCache) { $argsList += @("--moe-cache", $MoeCache) }
+    }
     if ($TurboQuant) {
         $argsList += @("--cache-type-k", "q8_0", "--cache-type-v", "turbo3")
-    } elseif ($CacheTypeK -or $CacheTypeV) {
+    } elseif ($Campagne -ne "gptoss" -and ($CacheTypeK -or $CacheTypeV)) {
         if ($CacheTypeK) { $argsList += @("--cache-type-k", $CacheTypeK) }
         if ($CacheTypeV) { $argsList += @("--cache-type-v", $CacheTypeV) }
     }
     # Warm-up serveur desactive : le banc fait son propre warm-up mesure
     $argsList += @("--no-warmup")
-    return Start-Process -FilePath $Exe -ArgumentList $argsList `
+    $proc = Start-Process -FilePath $Exe -ArgumentList $argsList `
         -RedirectStandardError $LogPath -RedirectStandardOutput $OutPath `
         -PassThru -WindowStyle Hidden
+    if ($AffinityMask -ne [IntPtr]::Zero) {
+        try {
+            Start-Sleep -Milliseconds 500
+            $p2 = Get-Process -Id $proc.Id -ErrorAction Stop
+            $p2.ProcessorAffinity = $AffinityMask
+            Write-Host ("     affinity=0x{0:X}" -f $AffinityMask.ToInt64())
+        } catch {
+            Write-Host ("     WARN affinity: {0}" -f $_.Exception.Message) -ForegroundColor Yellow
+        }
+    }
+    return $proc
 }
 
 # Schedule: by default label-major; -Alternate = round-robin labels for each (ctx, run)
@@ -330,11 +483,18 @@ foreach ($lab in $labelList) {
     "batch=$Batch"
     "ubatch=$UBatch"
     "batch_variants=$BatchVariants"
+    "tensor_split_variants=$TensorSplitVariants"
+    "threads_batch_variants=$ThreadsBatchVariants"
+    "device_variants=$DeviceVariants"
+    "config_variants=$ConfigVariants"
+    "numa_variants=$NumaVariants"
     "threads=$Threads"
     "threads_batch=$ThreadsBatch"
     "tensor_split=$TensorSplit"
     "devices=$Peripheriques"
     "numa=$Numa"
+    "ot=$Ot"
+    "moe_cache=$MoeCache"
     "turboquant=$TurboQuant"
     "alternate=$Alternate"
     "note=$NoteBuild"
@@ -351,6 +511,12 @@ Write-Host "CSV  : $csvPath"
 Write-Host "Meta : $metaPath"
 Write-Host "Labels=$($labelList -join ',') Ctx=$($ctxArr -join ',') Runs=$Runs Alternate=$Alternate"
 if ($BatchVariants) { Write-Host "BatchVariants=$BatchVariants" }
+if ($TensorSplitVariants) { Write-Host "TensorSplitVariants=$TensorSplitVariants" }
+if ($ThreadsBatchVariants) { Write-Host "ThreadsBatchVariants=$ThreadsBatchVariants" }
+if ($DeviceVariants) { Write-Host "DeviceVariants=$DeviceVariants" }
+if ($ConfigVariants) { Write-Host "ConfigVariants=$ConfigVariants" }
+if ($NumaVariants) { Write-Host "NumaVariants=$NumaVariants" }
+if ($Campagne -eq "gptoss") { Write-Host "OT=$Ot MoeCache=$MoeCache" }
 Write-Host ""
 
 $lastKey = ""
@@ -364,15 +530,27 @@ try {
         $exe = $serverMap[$lab]
         $bSz = [int]$batchMap[$lab].Batch
         $uSz = [int]$batchMap[$lab].UBatch
-        $key = "$lab|$ctx|$exe|$bSz|$uSz"
+        $tsVal = [string]$tsMap[$lab]
+        $tbVal = [int]$tbMap[$lab]
+        $devVal = [string]$devMap[$lab]
+        $numaVal = [string]$numaMap[$lab]
+        $affVal = [IntPtr]$affMap[$lab]
+        $key = "$lab|$ctx|$exe|$bSz|$uSz|$tsVal|$tbVal|$devVal|$numaVal|$affVal"
 
         if ($key -ne $lastKey) {
             Stop-LlamaServer
             $tag = "$lab-c$ctx"
             $logPath = Join-Path $dirLogs "polaris-$tag-$stamp.log"
             $outPath = Join-Path $dirLogs "polaris-$tag-$stamp.out.log"
-            Write-Host "---- charge $tag (-b $bSz -ub $uSz) ----" -ForegroundColor Yellow
-            $proc = Start-BenchServer -Exe $exe -Ctx $ctx -BatchSize $bSz -UBatchSize $uSz -LogPath $logPath -OutPath $outPath
+            $tsNote = if ($tsVal) { " ts=$tsVal" } else { " ts=auto" }
+            $tbNote = if ($tbVal -gt 0) { " -tb $tbVal" } else { "" }
+            $numaNote = if ($numaVal) { " numa=$numaVal" } else { " numa=off" }
+            Write-Host "---- charge $tag (-b $bSz -ub $uSz$tsNote$tbNote$numaNote) ----" -ForegroundColor Yellow
+            Write-Host "     devices=$devVal"
+            $proc = Start-BenchServer -Exe $exe -Ctx $ctx -BatchSize $bSz -UBatchSize $uSz `
+                -Devices $devVal -TensorSplitVal $tsVal -ThreadsBatchVal $tbVal `
+                -NumaVal $numaVal -AffinityMask $affVal `
+                -LogPath $logPath -OutPath $outPath
             Wait-ServerReady -TimeoutSec $TimeoutChargeSec -LogPath $logPath -ProcId $proc.Id
             $bufs = Get-BufferSizes -LogPath $logPath
             $exeSha = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
