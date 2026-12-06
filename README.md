@@ -97,25 +97,28 @@ Au-delà de TurboQuant et MoE : viser **les trois axes à la fois** (préremplis
 | -------- | ---------- | ------ |
 | 1 | Patch Vulkan GCN (4 builds) | **Fait** — MMQ retenu |
 | 2 | `-b` / `-ub` sur binaire MMQ | **Fait** — retenir `-b 1024 -ub 256` (PP +1,7 % vs 2048:512) ; détail `bench_results/polaris-llama70-20261112-115638.summary.md` |
-| 3 | `--tensor-split` (proportions layer, pas TP) | à faire |
-| 4 | Ordre PCIe / NUMA des GPU | à faire |
-| 5 | NUMA / affinité CPU (GPT-OSS) | à faire |
-| 6 | Quants GGUF | à faire |
-| 7 | Décodage spéculatif | à faire |
-| 8 | Fréquences mémoire GPU | à faire |
+| 3 | `--tensor-split` (proportions layer, pas TP) | **Fait** — `0.75` sur la RX 570 ; détail `bench_results/polaris-llama70-20261112-164924.summary.md` |
+| 4 | Ordre PCIe / NUMA des GPU | **Fait** — `--device …,Vulkan0` (570/PCH en dernier) : PP **+4,9 %**, TG **+16 %** ; détail `bench_results/polaris-llama70-20261112-190127.summary.md` · topo `pcie-topology-20261112-164949.md` |
+| 4b | Combinaison device + tensor-split | **Fait** — combo `…,0.75` **régresse** (~−7 % PP) ; retenir PCH-last **sans** tensor-split ; `…203205.summary.md` |
+| 4c | `-tb` (threads batch) | **Fait** — quasi neutre ; `-tb 16` +0,4 % PP max ; retenir sans `-tb` (ou 16 optionnel) ; `…20261116-085511.summary.md` |
+| 5 | NUMA / affinité CPU (**GPT-OSS**, campagne B) | **Fait** — retenir **sans `--numa`** (distribute/isolate/aff0 régressent PP −32…−35 %) ; `polaris-gptoss-20261116-171226.summary.md` |
+| 6 | Quants GGUF (70B) | à faire — avec bench **qualité**, pas tok/s seuls |
+| 7 | Décodage spéculatif | à faire — vise surtout le **TG** |
+| 8 | Fréquences mémoire GPU | à faire **après** goulot connu (sinon bruit) |
 
-Roadmap : **[Plan Optimiser PP-TG-VRAM.md](Plan%20Optimiser%20PP-TG-VRAM.md)** · source externe : [doteyeso-ops/rx580-vulkan-fa-lds](https://github.com/doteyeso-ops/rx580-vulkan-fa-lds)
+Roadmap : **[docs/Plan Optimiser PP-TG-VRAM.md](docs/Plan%20Optimiser%20PP-TG-VRAM.md)** · source externe : [doteyeso-ops/rx580-vulkan-fa-lds](https://github.com/doteyeso-ops/rx580-vulkan-fa-lds)
 
 ```powershell
 # Binaire MMQ retenu
 $mmq = ".\builds\mmq\llama-server.exe"
 
-# Lancement retenu (MMQ + batch)
-.\scripts\lancer_70b_6gpu.ps1 -ServeurLlama $mmq -Batch 1024 -UBatch 256
+# Lancement retenu (MMQ + batch + 570/PCH en dernier, sans tensor-split)
+.\scripts\lancer_70b_6gpu.ps1 -ServeurLlama $mmq -Batch 1024 -UBatch 256 `
+  -Peripheriques "Vulkan1,Vulkan2,Vulkan3,Vulkan4,Vulkan5,Vulkan0"
 
-# Reproduire le balayage batch
-.\scripts\benchmark_polaris.ps1 -ServeurLlama $mmq `
-  -BatchVariants "1024:256,2048:256,2048:512,4096:512,4096:1024" `
+# Reproduire le balayage ordre GPU (sans tensor-split)
+.\scripts\benchmark_polaris.ps1 -ServeurLlama $mmq -Batch 1024 -UBatch 256 `
+  -DeviceVariants "Vulkan0,Vulkan1,Vulkan2,Vulkan3,Vulkan4,Vulkan5;Vulkan1,Vulkan2,Vulkan3,Vulkan4,Vulkan5,Vulkan0;Vulkan5,Vulkan4,Vulkan3,Vulkan2,Vulkan1,Vulkan0" `
   -CtxList 8192 -PromptTokens 2048 -Runs 5
 ```
 
@@ -126,8 +129,8 @@ $mmq = ".\builds\mmq\llama-server.exe"
 Scénario **MoE** (placement `-ot` partiel GPU + experts CPU) sur les mêmes 6× Polaris — **non validé** comme le 70B.
 
 - Réf. expérimentale : **S-23** + `-t 8` + **`--moe-cache off`** (Polaris 8 Go : `512` alloue après patch mais ~9× plus lent)
-- Runbook : [docs/GPT-OSS_120B.md](GPT-OSS_120B.md)
-- Optimisations MoE + PR cache Vulkan : [docs/Plan Optimiser MoE.md](Plan%20Optimiser%20MoE.md) → upstream [PR #401](https://github.com/TheTom/llama-cpp-turboquant/pull/401)
+- Runbook : [docs/GPT-OSS_120B.md](docs/GPT-OSS_120B.md)
+- Optimisations MoE + PR cache Vulkan : [docs/Plan Optimiser MoE.md](docs/Plan%20Optimiser%20MoE.md) → upstream [PR #401](https://github.com/TheTom/llama-cpp-turboquant/pull/401)
 - Placement incrémental : `scripts/placer_experts_incremental.ps1` (**expérimental**, sans `-MoeCache` en prod)
 
 ## Prérequis
@@ -234,9 +237,9 @@ Pour gagner de la VRAM sur le cache KV (`turbo3`), un patch Polaris (wave64) et 
 
 Sur Polaris, sans ce patch, `turbo3` provoque un `GGML_ASSERT` (subgroup 32 vs wave64).
 
-- Patch, build et détails : [docs/TurboQuant_POLARIS.md](TurboQuant_POLARIS.md)
+- Patch, build et détails : [docs/TurboQuant_POLARIS.md](docs/TurboQuant_POLARIS.md)
 - Lancement avec TurboQuant : `.\scripts\lancer_70b_6gpu.ps1 -TurboQuant`
-- Contribution upstream (subgroup) : [Plan Optimiser MoE.md — § C.4](Plan%20Optimiser%20MoE.md#c4-pr-voisine--subgroup-set_rows-wave64)
+- Contribution upstream (subgroup) : [docs/Plan Optimiser MoE.md — § C.4](docs/Plan%20Optimiser%20MoE.md#c4-pr-voisine--subgroup-set_rows-wave64)
 
 Exemple (après patch + build TheTom) :
 
